@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useUnit } from '../lib/units'
 import {
   createSession,
@@ -9,8 +9,10 @@ import {
   getExerciseTemplate,
   getSession,
   getSetLogsForExercise,
+  getPreviousSession,
   getSetLogsForSession,
   getWorkoutTemplate,
+  touchSessionEnd,
   saveExerciseNote,
   updateSetLog,
 } from '../lib/db'
@@ -374,6 +376,8 @@ function ExerciseCard({
   comeback,
   note,
   staleness,
+  unmarkedLastTime,
+  onReviewLast,
   skipped,
   altName,
   isSwapped,
@@ -397,6 +401,9 @@ function ExerciseCard({
   comeback?: ComebackInfo
   note: NoteEntry
   staleness: number
+  /** Non-warmup sets left unticked the last time this movement was performed. */
+  unmarkedLastTime: number
+  onReviewLast?: () => void
   skipped: boolean
   altName: string | null
   isSwapped: boolean
@@ -470,6 +477,26 @@ function ExerciseCard({
             )}
             {staleness >= 1 && staleness < 3 && (
               <span className="text-ink-disabled text-xs" title={`No progress in ${staleness} session${staleness > 1 ? 's' : ''}`}>●</span>
+            )}
+            {/* A span, not a button: the whole card header is already a button,
+                and nesting interactive elements is invalid HTML — the browser
+                never delivers the inner click. */}
+            {unmarkedLastTime > 0 && onReviewLast && (
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={e => { e.stopPropagation(); onReviewLast() }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); onReviewLast() }
+                }}
+                className="text-xs px-2 py-0.5 rounded-lg border border-caution/40 text-caution bg-caution/10 flex items-center gap-1 shrink-0 active:opacity-70 cursor-pointer"
+                title="A set was left unticked last time, so this weight may be held back"
+              >
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+                </svg>
+                {unmarkedLastTime} unmarked
+              </span>
             )}
             {onSwap && altName && (
               <button
@@ -686,6 +713,9 @@ export default function WorkoutScreen() {
   const { sessionId } = useParams<{ sessionId: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
+  const location = useLocation()
+  /** Where "Done" goes back to, when this screen was opened from another one. */
+  const returnTo = (location.state as { returnTo?: string } | null)?.returnTo ?? null
 
   const [data, setData] = useState<WorkoutData | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -698,6 +728,11 @@ export default function WorkoutScreen() {
   const [swappedToAlt, setSwappedToAlt] = useState<Set<string>>(new Set())
   const [swapping, setSwapping] = useState<string | null>(null)
   const [addingSet, setAddingSet] = useState<string | null>(null)
+  const [prevSessionId, setPrevSessionId] = useState<string | null>(null)
+
+  /** A session that is already completed opens read-write but never re-completes:
+   *  it is being corrected, not performed. */
+  const editing = !!data?.session.completed_at
 
   const pendingUpdates = useRef<Map<string, Partial<SetLog>>>(new Map())
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -705,6 +740,18 @@ export default function WorkoutScreen() {
   // Keep a ref so note flush closures always see the latest state
   const notesRef = useRef<Record<string, NoteEntry>>({})
   useEffect(() => { notesRef.current = notes }, [notes])
+
+  // The previous outing of this same workout — the one whose unticked sets
+  // would be holding today's weights back.
+  const liveSessionId = editing ? null : data?.session.id
+  useEffect(() => {
+    if (!liveSessionId) { setPrevSessionId(null); return }
+    let cancelled = false
+    getPreviousSession(liveSessionId)
+      .then(p => { if (!cancelled) setPrevSessionId(p?.id ?? null) })
+      .catch(() => { if (!cancelled) setPrevSessionId(null) })
+    return () => { cancelled = true }
+  }, [liveSessionId])
 
   async function buildStalenessMap(exercises: ExerciseTemplate[]): Promise<Record<string, number>> {
     const entries = await Promise.all(
@@ -930,6 +977,54 @@ export default function WorkoutScreen() {
     noteFlushTimers.current.set(exerciseId, timer)
   }
 
+  /** Writes out every debounced set-log and note edit. */
+  async function flushAll(sid: string) {
+    if (flushTimer.current) clearTimeout(flushTimer.current)
+    await flushPending()
+    noteFlushTimers.current.forEach(t => clearTimeout(t))
+    noteFlushTimers.current.clear()
+    await Promise.all(
+      Object.entries(notesRef.current)
+        .filter(([, v]) => v.text.trim())
+        .map(([exerciseId, v]) => saveExerciseNote(sid, exerciseId, v.text, v.id)),
+    )
+  }
+
+  /** Opens another session for correction, remembering the way back. */
+  async function goToSession(id: string) {
+    if (!data) return
+    await flushAll(data.session.id)
+    navigate(`/workout/${id}`, { state: { returnTo: `/workout/${data.session.id}` } })
+  }
+
+  /**
+   * Leaves a past session being corrected. The session stays completed and its
+   * times stay as they were unless explicitly asked otherwise — the usual edit
+   * is a rep or a missed tick, not a change to when the workout happened.
+   *
+   * If we came from a session still in progress, its prescribed weights were
+   * computed before this correction, so they are rebuilt on the way back.
+   */
+  async function handleDoneEditing(updateEndTime: boolean) {
+    if (!data || completing) return
+    setCompleting(true)
+    try {
+      await flushAll(data.session.id)
+      if (updateEndTime) await touchSessionEnd(data.session.id)
+
+      const back = returnTo ?? `/sessions/${data.session.id}`
+      const live = back.match(/^\/workout\/(.+)$/)
+      if (live) {
+        const { recomputeSessionTargets } = await import('../lib/sessionPlan')
+        await recomputeSessionTargets(live[1])
+      }
+      navigate(back, { replace: true })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to save changes')
+      setCompleting(false)
+    }
+  }
+
   async function handleCompleteSession() {
     if (!data) return
 
@@ -945,22 +1040,7 @@ export default function WorkoutScreen() {
     )) return
 
     setCompleting(true)
-
-    // Flush debounced set-log writes
-    if (flushTimer.current) clearTimeout(flushTimer.current)
-    await flushPending()
-
-    // Flush any pending note saves (save all non-empty notes)
-    noteFlushTimers.current.forEach(t => clearTimeout(t))
-    noteFlushTimers.current.clear()
-    const latestNotes = notesRef.current
-    await Promise.all(
-      Object.entries(latestNotes)
-        .filter(([, v]) => v.text.trim())
-        .map(([exerciseId, v]) =>
-          saveExerciseNote(data.session.id, exerciseId, v.text, v.id),
-        ),
-    )
+    await flushAll(data.session.id)
 
     const { completeSession } = await import('../lib/db')
     await completeSession(data.session.id)
@@ -1122,6 +1202,12 @@ export default function WorkoutScreen() {
     // The label shown on the swap button is always the OTHER option
     const altName = isSwapped ? primaryExercise.name : (altExercise?.name ?? null)
 
+    // An unticked set last time means the prescription went unmet, so this
+    // weight is being held back — surface it while it can still be corrected.
+    // Warmups never reach here: getMovementHistory filters them out.
+    const unmarkedPrev = editing ? [] : prevExerciseSets.filter(l => !l.completed)
+    const reviewSessionId = unmarkedPrev[0]?.session_id
+
     return (
       <ExerciseCard
         key={primaryExercise.id}
@@ -1135,6 +1221,8 @@ export default function WorkoutScreen() {
         comeback={data!.comebacks[activeExercise.id]}
         note={notes[activeExercise.id] ?? { text: '' }}
         staleness={data!.stalenessMap[activeExercise.id] ?? 0}
+        unmarkedLastTime={unmarkedPrev.length}
+        onReviewLast={reviewSessionId ? () => goToSession(reviewSessionId) : undefined}
         skipped={skipped.has(primaryExercise.id)}
         altName={altName}
         isSwapped={isSwapped}
@@ -1157,21 +1245,48 @@ export default function WorkoutScreen() {
         {/* Header */}
         <div className="flex items-center gap-3 mb-2">
           <button
-            onClick={() => navigate('/')}
-            className="w-9 h-9 flex items-center justify-center rounded-xl bg-surface border border-edge text-ink-secondary active:opacity-70"
-            aria-label="Back to home"
+            onClick={() => (editing ? handleDoneEditing(false) : navigate('/'))}
+            className="w-9 h-9 flex items-center justify-center rounded-xl bg-surface border border-edge text-ink-secondary active:opacity-70 shrink-0"
+            aria-label={editing ? 'Back' : 'Back to home'}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="15 18 9 12 15 6" />
             </svg>
           </button>
-          <div>
+          <div className="flex-1 min-w-0">
             <h1 className="text-xl font-bold text-ink">{template.name}</h1>
             <p className="text-xs text-ink-secondary">
-              {new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}
+              {new Date(data.session.started_at)
+                .toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}
             </p>
           </div>
+          {prevSessionId && (
+            <button
+              onClick={() => goToSession(prevSessionId)}
+              className="shrink-0 flex items-center gap-1 px-2.5 h-9 rounded-xl bg-surface border border-edge text-xs font-medium text-ink-secondary active:opacity-70"
+              title="Open the previous session of this workout to correct it"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="1 4 1 10 7 10" />
+                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+              </svg>
+              Previous
+            </button>
+          )}
         </div>
+
+        {/* Correcting an earlier session, not performing one */}
+        {editing && (
+          <div className="rounded-xl border border-caution/40 bg-caution/10 px-3 py-2.5 flex items-start gap-2">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-caution mt-0.5 shrink-0">
+              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+              <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z" />
+            </svg>
+            <p className="text-xs text-caution leading-relaxed">
+              Editing a past session. Changes save as you go and its recorded times stay as they are.
+            </p>
+          </div>
+        )}
 
         {/* Comeback banner */}
         {comebackSummary && !comebackDismissed && (
@@ -1212,21 +1327,42 @@ export default function WorkoutScreen() {
           <CollapsibleBlock title="Cooldown" text={template.cooldown_text} />
         )}
 
-        {/* Complete session */}
-        <div className="pt-2 pb-8">
-          <button
-            onClick={handleCompleteSession}
-            disabled={completing}
-            className={`w-full font-bold rounded-2xl py-4 min-h-touch text-base transition-all
-              ${allWorkingSetsComplete
-                ? 'bg-positive text-gray-900 active:opacity-80 shadow-elevated'
-                : 'bg-surface border border-edge text-ink-secondary'
-              }
-              ${completing ? 'opacity-50' : ''}
-            `}
-          >
-            {completing ? 'Saving…' : allWorkingSetsComplete ? 'Complete Session' : 'Complete Session (sets remaining)'}
-          </button>
+        {/* Finish: complete a live session, or leave one being corrected */}
+        <div className="pt-2 pb-8 flex flex-col gap-2">
+          {editing ? (
+            <>
+              <button
+                onClick={() => handleDoneEditing(false)}
+                disabled={completing}
+                className={`w-full font-bold rounded-2xl py-4 min-h-touch text-base transition-all
+                  bg-positive text-gray-900 active:opacity-80 shadow-elevated
+                  ${completing ? 'opacity-50' : ''}`}
+              >
+                {completing ? 'Saving…' : 'Done'}
+              </button>
+              <button
+                onClick={() => handleDoneEditing(true)}
+                disabled={completing}
+                className="w-full rounded-2xl py-3 min-h-touch text-xs font-medium bg-surface border border-edge text-ink-secondary active:opacity-70 disabled:opacity-50"
+              >
+                Done, and set the end time to now
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={handleCompleteSession}
+              disabled={completing}
+              className={`w-full font-bold rounded-2xl py-4 min-h-touch text-base transition-all
+                ${allWorkingSetsComplete
+                  ? 'bg-positive text-gray-900 active:opacity-80 shadow-elevated'
+                  : 'bg-surface border border-edge text-ink-secondary'
+                }
+                ${completing ? 'opacity-50' : ''}
+              `}
+            >
+              {completing ? 'Saving…' : allWorkingSetsComplete ? 'Complete Session' : 'Complete Session (sets remaining)'}
+            </button>
+          )}
         </div>
 
       </div>

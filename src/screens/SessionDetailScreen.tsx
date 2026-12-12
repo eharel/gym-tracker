@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useUnit } from '../lib/units'
 import { buildGCalUrl } from '../lib/gcal'
-import { getExerciseTemplates, getSetLogsForSession, reopenSession } from '../lib/db'
+import { getExerciseTemplates, getSetLogsForSession } from '../lib/db'
 import EditTimesModal from '../components/EditTimesModal'
 import type { ExerciseTemplate, SetLog } from '../types'
 import { supabase } from '../lib/supabase'
@@ -66,20 +66,14 @@ export default function SessionDetailScreen() {
   const [exerciseLogs, setExerciseLogs] = useState<ExerciseLog[]>([])
   const [error, setError] = useState<string | null>(null)
   const [editingTime, setEditingTime] = useState(false)
-  const [reopening, setReopening] = useState(false)
 
-  // Clears completed_at and drops back into the live workout screen —
-  // completing it again (with the original notes intact) closes it back up
-  async function handleReopen() {
-    if (!sessionId || reopening) return
-    setReopening(true)
-    try {
-      await reopenSession(sessionId)
-      navigate(`/workout/${sessionId}`)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to reopen session')
-      setReopening(false)
-    }
+  // Opens the workout screen on a session that stays completed. Nothing about
+  // the session's state or times changes: the screen detects completed_at and
+  // renders in edit mode. Keeping it completed matters — history filters on
+  // completed_at, so a reopened session silently drops out of progression.
+  function handleEditSets() {
+    if (!sessionId) return
+    navigate(`/workout/${sessionId}`, { state: { returnTo: `/sessions/${sessionId}` } })
   }
 
   async function load(id: string) {
@@ -315,15 +309,14 @@ export default function SessionDetailScreen() {
               Google Calendar
             </a>
             <button
-              onClick={handleReopen}
-              disabled={reopening}
-              className="flex-1 flex items-center justify-center gap-1.5 border border-edge rounded-xl py-2.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-edge-strong active:opacity-70 transition-colors disabled:opacity-50"
+              onClick={handleEditSets}
+              className="flex-1 flex items-center justify-center gap-1.5 border border-edge rounded-xl py-2.5 text-xs font-medium text-ink-secondary hover:text-ink hover:border-edge-strong active:opacity-70 transition-colors"
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="1 4 1 10 7 10" />
-                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z" />
               </svg>
-              {reopening ? 'Reopening…' : 'Reopen workout'}
+              Edit sets
             </button>
           </div>
         )}

@@ -368,6 +368,70 @@ describe('initializeSession', () => {
     expect(backoff?.target_reps).toBe('8-10')
   })
 
+  // Regression: every set_log in a session shares one created_at (single bulk
+  // insert), so the planner receives them in arbitrary order. The base weight
+  // must come from set 1, not from whichever row happened to arrive first.
+  it('takes the base weight from the lowest set_index, whatever order logs arrive in', () => {
+    const row = makeExerciseTemplate({
+      id: 'row', name: 'DB Chest-Supported Row', warmup_rule: 'none',
+      warmup_percentages: null, warmup_reps: null,
+      working_set_count: 2, working_set_type: 'straight_sets',
+      working_rep_target: '10-12', backoff_set_count: 0,
+      backoff_percentage: null, backoff_rep_target: null,
+      weight_increment: 5,
+    })
+    // Set 1 at 55, set 2 dropped to 45 — delivered newest-first.
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 1, actual_weight: 45, actual_reps: 10 }),
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 0, actual_weight: 55, actual_reps: 10 }),
+    ]
+
+    const sets = initializeSession([row], lastSetLogs)
+    expect(sets.filter(s => s.set_type === 'working')[0].target_weight).toBe(55)
+  })
+
+  // Regression: working_set_count is the prescription, not a cap. Bonus sets
+  // beyond it must not be able to veto a progression already earned.
+  it('progresses on the prescribed sets even when an extra set falls short', () => {
+    const curls = makeExerciseTemplate({
+      id: 'curls', name: 'EZ Bar Curls', warmup_rule: 'none',
+      warmup_percentages: null, warmup_reps: null,
+      working_set_count: 2, working_set_type: 'straight_sets',
+      working_rep_target: '10-12', backoff_set_count: 0,
+      backoff_percentage: null, backoff_rep_target: null,
+      weight_increment: 5,
+    })
+    // Prescribed two sets both hit the top of the range; a third bonus set died at 8.
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'curls', set_type: 'working', set_index: 0, actual_weight: 60, actual_reps: 12 }),
+      makeSetLog({ exercise_template_id: 'curls', set_type: 'working', set_index: 1, actual_weight: 60, actual_reps: 12 }),
+      makeSetLog({ exercise_template_id: 'curls', set_type: 'working', set_index: 2, actual_weight: 60, actual_reps: 8 }),
+    ]
+
+    const sets = initializeSession([curls], lastSetLogs)
+    expect(sets.filter(s => s.set_type === 'working')[0].target_weight).toBe(65)
+  })
+
+  // The Dec 4 case: an unticked set leaves the prescription unmet, so the
+  // weight must hold rather than progress on partial evidence.
+  it('holds the weight when a prescribed set was never completed', () => {
+    const row = makeExerciseTemplate({
+      id: 'row', name: 'DB Chest-Supported Row', warmup_rule: 'none',
+      warmup_percentages: null, warmup_reps: null,
+      working_set_count: 2, working_set_type: 'straight_sets',
+      working_rep_target: '10-12', backoff_set_count: 0,
+      backoff_percentage: null, backoff_rep_target: null,
+      weight_increment: 5,
+    })
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 0, actual_weight: null, actual_reps: 12, completed: false }),
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 1, actual_weight: 55, actual_reps: 12 }),
+    ]
+
+    const sets = initializeSession([row], lastSetLogs)
+    expect(sets.filter(s => s.set_type === 'working')[0].target_weight).toBe(55)
+  })
+
   it('generates correct warmup for a dumbbell_percentage exercise', () => {
     const rdl = makeExerciseTemplate({
       id: 'rdl',

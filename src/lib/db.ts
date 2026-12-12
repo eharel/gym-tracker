@@ -174,6 +174,7 @@ export async function getMovementHistory(
       .not('sessions.completed_at', 'is', null)
       .gte('sessions.completed_at', since)
       .order('created_at', { ascending: false })
+      .order('set_index', { ascending: true })
       .range(from, from + PAGE - 1)
     if (opts.excludeSessionId) q = q.neq('session_id', opts.excludeSessionId)
     const { data, error } = await q
@@ -323,11 +324,32 @@ export async function completeSession(
   return data
 }
 
-/** Moves a completed session back to in-progress so it can be edited live. */
-export async function reopenSession(sessionId: string): Promise<void> {
+/** The previous completed session of the same workout, or null if none. */
+export async function getPreviousSession(
+  sessionId: string,
+): Promise<{ id: string; started_at: string } | null> {
+  const current = await getSession(sessionId)
+  if (!current) return null
+  const { data, error } = await supabase
+    .from('sessions')
+    .select('id, started_at')
+    .eq('profile_id', requireProfileId())
+    .eq('workout_template_id', current.workout_template_id)
+    .lt('started_at', current.started_at)
+    .not('completed_at', 'is', null)
+    .order('started_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  if (error) throw error
+  return data
+}
+
+/** Sets a session's end time to now. Used only when the user explicitly asks
+ *  for it after editing a past session — editing otherwise leaves times alone. */
+export async function touchSessionEnd(sessionId: string): Promise<void> {
   const { error } = await supabase
     .from('sessions')
-    .update({ completed_at: null })
+    .update({ completed_at: new Date().toISOString() })
     .eq('id', sessionId)
   if (error) throw error
 }
@@ -418,7 +440,10 @@ export async function getSetLogsForExercise(
     .from('set_logs')
     .select('*')
     .in('exercise_template_id', siblingIds.length ? siblingIds : [exerciseTemplateId])
+    // set_index breaks the tie: a session's rows are one bulk insert and so
+    // all share a created_at, leaving their order otherwise arbitrary
     .order('created_at', { ascending: false })
+    .order('set_index', { ascending: true })
     .limit(limit)
   if (error) throw error
   return (data ?? []).map(l => ({ ...l, exercise_template_id: exerciseTemplateId }))
@@ -453,6 +478,22 @@ export async function updateSetLog(
     .single()
   if (error) throw error
   return data
+}
+
+/** Bulk target_weight rewrite, guarded so a set completed between the
+ *  recompute and the write is never overwritten. */
+export async function updateSetTargets(
+  updates: { id: string; target_weight: number | null }[],
+): Promise<void> {
+  await Promise.all(
+    updates.map(({ id, target_weight }) =>
+      supabase
+        .from('set_logs')
+        .update({ target_weight })
+        .eq('id', id)
+        .eq('completed', false),
+    ),
+  )
 }
 
 /** Updates target_weight for all incomplete sets of a given exercise in a session.

@@ -77,3 +77,45 @@ export function describeComebackLifts(summary: ComebackSummary): string {
   const more = summary.lifts.length - 3
   return more > 0 ? `${shown} +${more} more` : shown
 }
+
+/**
+ * Rebuilds the prescribed weights of a session that is still open, after its
+ * history changed underneath it — typically because the user went back and
+ * corrected a set in an earlier session.
+ *
+ * Only sets that are still untouched are rewritten: anything already completed
+ * is a record of what happened, and anything the user overrode by hand is a
+ * deliberate choice. Both outrank a freshly computed suggestion.
+ *
+ * Returns how many sets changed, so the caller can say whether anything moved.
+ */
+export async function recomputeSessionTargets(sessionId: string): Promise<number> {
+  const { getSession, getWorkoutTemplate, getSetLogsForSession, updateSetTargets } =
+    await import('./db')
+  const { initializeSession } = await import('./calculations')
+
+  const session = await getSession(sessionId)
+  if (!session || session.completed_at) return 0
+  const template = await getWorkoutTemplate(session.workout_template_id)
+  if (!template) return 0
+
+  const plan = await planSession(template.id, {
+    excludeSessionId: sessionId,
+    now: new Date(session.started_at),
+  })
+  const fresh = initializeSession(plan.exercises, plan.refLogs, plan.factors)
+  const key = (l: { exercise_template_id: string; set_type: string; set_index: number }) =>
+    `${l.exercise_template_id}|${l.set_type}|${l.set_index}`
+  const freshBy = new Map(fresh.map(f => [key(f), f]))
+
+  const existing = await getSetLogsForSession(sessionId)
+  const changes: { id: string; target_weight: number | null }[] = []
+  for (const row of existing) {
+    if (row.completed || row.is_weight_override) continue
+    const f = freshBy.get(key(row))
+    if (!f || f.target_weight === row.target_weight) continue
+    changes.push({ id: row.id, target_weight: f.target_weight })
+  }
+  if (changes.length) await updateSetTargets(changes)
+  return changes.length
+}

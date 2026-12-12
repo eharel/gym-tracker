@@ -431,23 +431,32 @@ function getSuggestedWeight(
     }
   } else {
     // straight_sets or amrap
-    const workingSets = lastSetLogs.filter(
-      l =>
-        l.exercise_template_id === ex.id &&
-        (l.set_type === 'working' || l.set_type === 'amrap') &&
-        l.completed &&
-        (l.actual_weight !== null || l.target_weight !== null),
-    )
+    // Sorted by set_index: every log in a session shares one created_at (they
+    // are a single bulk insert), so the order they arrive in is arbitrary and
+    // "the first working set" is only meaningful once sorted.
+    const workingSets = lastSetLogs
+      .filter(
+        l =>
+          l.exercise_template_id === ex.id &&
+          (l.set_type === 'working' || l.set_type === 'amrap') &&
+          l.completed &&
+          (l.actual_weight !== null || l.target_weight !== null),
+      )
+      .sort((a, b) => a.set_index - b.set_index)
     if (workingSets.length === 0) return null
     base = workingSets[0].actual_weight ?? workingSets[0].target_weight!
 
-    // Normal mode: check progression for straight sets
+    // Normal mode: check progression for straight sets.
+    // Judged on the prescribed sets only — working_set_count is the target, so
+    // extra sets logged beyond it are bonus work and must not be able to veto a
+    // progression the prescription already earned.
+    const prescribed = workingSets.slice(0, ex.working_set_count)
     if (
       factor === undefined &&
       ex.working_set_type === 'straight_sets' &&
       ex.working_rep_target &&
-      workingSets.length >= ex.working_set_count &&
-      workingSets.every(
+      prescribed.length >= ex.working_set_count &&
+      prescribed.every(
         l => l.actual_reps !== null && hasEarnedProgression(ex.working_rep_target!, l.actual_reps!),
       )
     ) {
