@@ -419,8 +419,6 @@ export async function getSetLogsForSession(sessionId: string): Promise<SetLog[]>
   return data
 }
 
-/** Returns set_logs for a given exercise across all sessions, newest-first.
- *  Used by calcStaleness and session initialization. */
 /**
  * Recent logs for an exercise's whole movement (every program's copy),
  * newest-first, remapped onto the requested id so callers can filter by it.
@@ -491,26 +489,6 @@ export async function updateSetTargets(
         .from('set_logs')
         .update({ target_weight })
         .eq('id', id)
-        .eq('completed', false),
-    ),
-  )
-}
-
-/** Updates target_weight for all incomplete sets of a given exercise in a session.
- *  Called when the user changes the top set weight mid-session. */
-export async function recalcTargetWeights(
-  sessionId: string,
-  exerciseTemplateId: string,
-  setUpdates: { id: string; target_weight: number }[],
-): Promise<void> {
-  await Promise.all(
-    setUpdates.map(({ id, target_weight }) =>
-      supabase
-        .from('set_logs')
-        .update({ target_weight })
-        .eq('id', id)
-        .eq('session_id', sessionId)
-        .eq('exercise_template_id', exerciseTemplateId)
         .eq('completed', false),
     ),
   )

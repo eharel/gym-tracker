@@ -1,0 +1,396 @@
+import { describe, expect, it } from 'vitest'
+import {
+  calcBackoffWeight,
+  calcDumbbellWarmup,
+  calcWarmupWeight,
+  initializeSession,
+} from './calculations'
+import type { ExerciseTemplate, SetLog } from '../types'
+
+// Cases built from the real program's own numbers — Squat 290, Bench 230,
+// RDL 190, the EZ-bar curls, the chest-supported row. These exist to pin down
+// behaviour that actually went wrong on real sessions, so the arithmetic in
+// the expectations is the point: do not "simplify" it to round figures.
+//
+// Generic, example-free coverage of these same functions lives in
+// calculations.test.ts.
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+function makeSetLog(overrides: Partial<SetLog> = {}): SetLog {
+  return {
+    id: 'test-id',
+    session_id: 'session-id',
+    exercise_template_id: 'ex-id',
+    set_index: 0,
+    set_type: 'top',
+    target_weight: 100,
+    actual_weight: 100,
+    target_reps: '3-5',
+    actual_reps: 4,
+    is_weight_override: false,
+    completed: true,
+    created_at: new Date().toISOString(),
+    ...overrides,
+  }
+}
+
+function makeExerciseTemplate(overrides: Partial<ExerciseTemplate> = {}): ExerciseTemplate {
+  return {
+    id: 'ex-id',
+    workout_template_id: 'template-id',
+    name: 'Squat',
+    position: 0,
+    rpe_target: '8-9',
+    notes: null,
+    superset_group: null,
+    is_optional: false,
+    warmup_rule: 'percentage_of_top_set',
+    warmup_percentages: [0, 0.45, 0.65, 0.85],
+    warmup_reps: [10, 5, 3, 1],
+    warmup_db_percentage: null,
+    warmup_db_reps: null,
+    warmup_fixed_weight: null,
+    warmup_fixed_reps: null,
+    working_set_count: 1,
+    working_set_type: 'top_set',
+    working_rep_target: '2-4',
+    backoff_set_count: 1,
+    backoff_percentage: 0.81,
+    backoff_rep_target: '8-10',
+    weight_increment: 5,
+    rounding_increment: 5,
+    created_at: new Date().toISOString(),
+    ...overrides,
+  }
+}
+
+// ─── calcWarmupWeight ───────────────────────────────────────────────────────
+
+describe('calcWarmupWeight', () => {
+  it('returns 45 for percentage 0 (empty bar), regardless of top set weight', () => {
+    expect(calcWarmupWeight(290, 0)).toBe(45)
+    expect(calcWarmupWeight(500, 0)).toBe(45)
+  })
+
+  // Squat 290 lbs warmup series from spec seed data
+  it('290 × 0.45 = 130.5 → rounds to 130', () => {
+    expect(calcWarmupWeight(290, 0.45)).toBe(130)
+  })
+
+  it('290 × 0.65 = 188.5 → rounds to 190', () => {
+    expect(calcWarmupWeight(290, 0.65)).toBe(190)
+  })
+
+  it('290 × 0.85 = 246.5 → rounds to 245', () => {
+    expect(calcWarmupWeight(290, 0.85)).toBe(245)
+  })
+
+  // Bench 230 lbs warmup series from spec seed data
+  it('230 × 0.45 = 103.5 → rounds to 105', () => {
+    expect(calcWarmupWeight(230, 0.45)).toBe(105)
+  })
+
+  it('230 × 0.65 = 149.5 → rounds to 150', () => {
+    expect(calcWarmupWeight(230, 0.65)).toBe(150)
+  })
+
+  it('230 × 0.85 = 195.5 → rounds to 195', () => {
+    expect(calcWarmupWeight(230, 0.85)).toBe(195)
+  })
+
+  it('rounds to custom increment', () => {
+    expect(calcWarmupWeight(100, 0.33, 2.5)).toBe(32.5)
+  })
+
+  it('rounds down when exactly halfway', () => {
+    // 200 × 0.625 = 125.0 → exactly on boundary → 125
+    expect(calcWarmupWeight(200, 0.625)).toBe(125)
+  })
+})
+
+describe('calcDumbbellWarmup', () => {
+  // RDL 190 lbs → 190 × 0.6 = 114 → rounds to 115
+  it('RDL 190 lbs → 115 lbs at the default percentage', () => {
+    expect(calcDumbbellWarmup(190)).toBe(115)
+  })
+  // Exercises that want the old lighter primer pass it explicitly
+  it('RDL 190 lbs → 60 lbs at 32.5%', () => {
+    expect(calcDumbbellWarmup(190, 0.325)).toBe(60)
+  })
+
+  // Pendlay Row keeps the lighter 32.5%: 155 × 0.325 = 50.375 → rounds to 50
+  it('Pendlay Row 155 lbs → 50 lbs DB at 32.5%', () => {
+    expect(calcDumbbellWarmup(155, 0.325)).toBe(50)
+  })
+
+  it('uses custom dbPercentage', () => {
+    expect(calcDumbbellWarmup(200, 0.5)).toBe(100)
+  })
+
+  it('rounds to custom increment', () => {
+    expect(calcDumbbellWarmup(100, 0.325, 2.5)).toBe(32.5)
+  })
+})
+
+describe('calcBackoffWeight', () => {
+  // From spec back-off table
+  it('Squat 290 × 0.81 = 234.9 → 235', () => {
+    expect(calcBackoffWeight(290, 0.81)).toBe(235)
+  })
+
+  it('Bench 230 × 0.85 = 195.5 → 195', () => {
+    expect(calcBackoffWeight(230, 0.85)).toBe(195)
+  })
+
+  it('Incline 175 × 0.83 = 145.25 → 145', () => {
+    expect(calcBackoffWeight(175, 0.83)).toBe(145)
+  })
+
+  it('OHP 95 × 0.78 = 74.1 → 75', () => {
+    expect(calcBackoffWeight(95, 0.78)).toBe(75)
+  })
+
+  it('rounds to custom increment', () => {
+    expect(calcBackoffWeight(100, 0.81, 2.5)).toBe(80)
+  })
+})
+
+describe('initializeSession', () => {
+  it('generates correct warmup + top + backoff sets for a percentage_of_top_set exercise', () => {
+    const squat = makeExerciseTemplate() // Squat, top set 290, backoff 81%
+    const lastSetLogs = [
+      // actual_reps: 3 → below the '2-4' ceiling, so no auto-progression
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'top', actual_weight: 290, actual_reps: 3 }),
+    ]
+
+    const sets = initializeSession([squat], lastSetLogs)
+
+    // 4 warmup + 1 top + 1 backoff = 6 sets
+    expect(sets).toHaveLength(6)
+
+    const warmups = sets.filter(s => s.set_type === 'warmup')
+    expect(warmups).toHaveLength(4)
+    expect(warmups.map(s => s.target_weight)).toEqual([45, 130, 190, 245])
+    expect(warmups.map(s => s.target_reps)).toEqual(['10', '5', '3', '1'])
+
+    const top = sets.find(s => s.set_type === 'top')
+    expect(top?.target_weight).toBe(290)
+    expect(top?.target_reps).toBe('2-4')
+
+    const backoff = sets.find(s => s.set_type === 'backoff')
+    expect(backoff?.target_weight).toBe(235) // 290 × 0.81 → 235
+    expect(backoff?.target_reps).toBe('8-10')
+  })
+
+  // Regression: every set_log in a session shares one created_at (single bulk
+  // insert), so the planner receives them in arbitrary order. The base weight
+  // must come from set 1, not from whichever row happened to arrive first.
+  it('takes the base weight from the lowest set_index, whatever order logs arrive in', () => {
+    const row = makeExerciseTemplate({
+      id: 'row', name: 'DB Chest-Supported Row', warmup_rule: 'none',
+      warmup_percentages: null, warmup_reps: null,
+      working_set_count: 2, working_set_type: 'straight_sets',
+      working_rep_target: '10-12', backoff_set_count: 0,
+      backoff_percentage: null, backoff_rep_target: null,
+      weight_increment: 5,
+    })
+    // Set 1 at 55, set 2 dropped to 45 — delivered newest-first.
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 1, actual_weight: 45, actual_reps: 10 }),
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 0, actual_weight: 55, actual_reps: 10 }),
+    ]
+
+    const sets = initializeSession([row], lastSetLogs)
+    expect(sets.filter(s => s.set_type === 'working')[0].target_weight).toBe(55)
+  })
+
+  // Regression: working_set_count is the prescription, not a cap. Bonus sets
+  // beyond it must not be able to veto a progression already earned.
+  it('progresses on the prescribed sets even when an extra set falls short', () => {
+    const curls = makeExerciseTemplate({
+      id: 'curls', name: 'EZ Bar Curls', warmup_rule: 'none',
+      warmup_percentages: null, warmup_reps: null,
+      working_set_count: 2, working_set_type: 'straight_sets',
+      working_rep_target: '10-12', backoff_set_count: 0,
+      backoff_percentage: null, backoff_rep_target: null,
+      weight_increment: 5,
+    })
+    // Prescribed two sets both hit the top of the range; a third bonus set died at 8.
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'curls', set_type: 'working', set_index: 0, actual_weight: 60, actual_reps: 12 }),
+      makeSetLog({ exercise_template_id: 'curls', set_type: 'working', set_index: 1, actual_weight: 60, actual_reps: 12 }),
+      makeSetLog({ exercise_template_id: 'curls', set_type: 'working', set_index: 2, actual_weight: 60, actual_reps: 8 }),
+    ]
+
+    const sets = initializeSession([curls], lastSetLogs)
+    expect(sets.filter(s => s.set_type === 'working')[0].target_weight).toBe(65)
+  })
+
+  // The Dec 4 case: an unticked set leaves the prescription unmet, so the
+  // weight must hold rather than progress on partial evidence.
+  it('holds the weight when a prescribed set was never completed', () => {
+    const row = makeExerciseTemplate({
+      id: 'row', name: 'DB Chest-Supported Row', warmup_rule: 'none',
+      warmup_percentages: null, warmup_reps: null,
+      working_set_count: 2, working_set_type: 'straight_sets',
+      working_rep_target: '10-12', backoff_set_count: 0,
+      backoff_percentage: null, backoff_rep_target: null,
+      weight_increment: 5,
+    })
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 0, actual_weight: null, actual_reps: 12, completed: false }),
+      makeSetLog({ exercise_template_id: 'row', set_type: 'working', set_index: 1, actual_weight: 55, actual_reps: 12 }),
+    ]
+
+    const sets = initializeSession([row], lastSetLogs)
+    expect(sets.filter(s => s.set_type === 'working')[0].target_weight).toBe(55)
+  })
+
+  it('generates correct warmup for a dumbbell_percentage exercise', () => {
+    const rdl = makeExerciseTemplate({
+      id: 'rdl',
+      name: 'Barbell RDL',
+      warmup_rule: 'dumbbell_percentage',
+      warmup_percentages: null,
+      warmup_reps: null,
+      warmup_db_percentage: 0.325,
+      warmup_db_reps: 10,
+      working_set_count: 3,
+      working_set_type: 'straight_sets',
+      working_rep_target: '8-10',
+      backoff_set_count: 0,
+      backoff_percentage: null,
+      backoff_rep_target: null,
+    })
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'rdl', set_type: 'working', actual_weight: 190 }),
+    ]
+
+    const sets = initializeSession([rdl], lastSetLogs)
+
+    // 1 warmup + 3 working = 4 sets
+    expect(sets).toHaveLength(4)
+
+    const warmup = sets.find(s => s.set_type === 'warmup')
+    expect(warmup?.target_weight).toBe(60) // 190 × 0.325 → 61.75 → 60
+    expect(warmup?.target_reps).toBe('10')
+
+    const workingSets = sets.filter(s => s.set_type === 'working')
+    expect(workingSets).toHaveLength(3)
+    workingSets.forEach(s => expect(s.target_weight).toBe(190))
+  })
+
+  it('generates correct warmup for a fixed_weight exercise', () => {
+    const bss = makeExerciseTemplate({
+      id: 'bss',
+      name: 'Bulgarian Split Squat',
+      warmup_rule: 'fixed_weight',
+      warmup_percentages: null,
+      warmup_reps: null,
+      warmup_fixed_weight: 0,
+      warmup_fixed_reps: 10,
+      working_set_count: 3,
+      working_set_type: 'straight_sets',
+      working_rep_target: '8-10',
+      backoff_set_count: 0,
+      backoff_percentage: null,
+      backoff_rep_target: null,
+    })
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'bss', set_type: 'working', actual_weight: 45 }),
+    ]
+
+    const sets = initializeSession([bss], lastSetLogs)
+
+    expect(sets).toHaveLength(4) // 1 warmup + 3 working
+    expect(sets[0].set_type).toBe('warmup')
+    expect(sets[0].target_weight).toBe(0) // bodyweight
+  })
+
+  it('generates no warmup sets for a "none" warmup rule exercise', () => {
+    const pullups = makeExerciseTemplate({
+      id: 'pullups',
+      name: 'Pull-ups',
+      warmup_rule: 'none',
+      warmup_percentages: null,
+      warmup_reps: null,
+      working_set_count: 3,
+      working_set_type: 'straight_sets',
+      working_rep_target: 'AMRAP',
+      backoff_set_count: 0,
+      backoff_percentage: null,
+      backoff_rep_target: null,
+    })
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'pullups', set_type: 'working', actual_weight: 0 }),
+    ]
+
+    const sets = initializeSession([pullups], lastSetLogs)
+
+    expect(sets).toHaveLength(3)
+    sets.forEach(s => expect(s.set_type).toBe('working'))
+  })
+
+  it('sets null target_weight when there is no prior session data', () => {
+    const squat = makeExerciseTemplate()
+    const sets = initializeSession([squat], [])
+
+    // No working weight → no warmup sets generated, top set has null weight
+    const top = sets.find(s => s.set_type === 'top')
+    expect(top?.target_weight).toBeNull()
+  })
+
+  it('sets completed: false and actual_weight: null on all generated sets', () => {
+    const squat = makeExerciseTemplate()
+    const lastSetLogs = [
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'top', actual_weight: 290 }),
+    ]
+    const sets = initializeSession([squat], lastSetLogs)
+
+    sets.forEach(s => {
+      expect(s.completed).toBe(false)
+      expect(s.actual_weight).toBeNull()
+      expect(s.is_weight_override).toBe(false)
+    })
+  })
+
+  it('pre-fills working actual_reps from last session and warmups from the prescription', () => {
+    const squat = makeExerciseTemplate()
+    // Build realistic last-session logs with correct set_index values:
+    // 4 warmups (0-3) + top (4) + backoff (5)
+    const lastSetLogs = [
+      // Logged reps deliberately differ from the [10, 5, 3, 1] prescription
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'warmup', set_index: 0, actual_reps: 12 }),
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'warmup', set_index: 1, actual_reps: 6 }),
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'warmup', set_index: 2, actual_reps: 4 }),
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'warmup', set_index: 3, actual_reps: 2 }),
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'top',    set_index: 4, actual_weight: 290, actual_reps: 3 }),
+      makeSetLog({ exercise_template_id: 'ex-id', set_type: 'backoff', set_index: 5, actual_reps: 9 }),
+    ]
+
+    const sets = initializeSession([squat], lastSetLogs)
+
+    // Warmups pre-fill from the template prescription (not history):
+    // fixture prescribes [10, 5, 3, 1], last session logged different reps
+    expect(sets.find(s => s.set_type === 'warmup' && s.set_index === 0)?.actual_reps).toBe(10)
+    expect(sets.find(s => s.set_type === 'warmup' && s.set_index === 3)?.actual_reps).toBe(1)
+    expect(sets.find(s => s.set_type === 'top')?.actual_reps).toBe(3)
+    expect(sets.find(s => s.set_type === 'backoff')?.actual_reps).toBe(9)
+  })
+
+  it('sorts exercises by position before generating sets', () => {
+    const exA = makeExerciseTemplate({ id: 'a', position: 1, name: 'Bench', warmup_rule: 'none', working_set_count: 1, working_set_type: 'top_set', backoff_set_count: 0 })
+    const exB = makeExerciseTemplate({ id: 'b', position: 0, name: 'Squat', warmup_rule: 'none', working_set_count: 1, working_set_type: 'top_set', backoff_set_count: 0 })
+    const logs = [
+      makeSetLog({ exercise_template_id: 'a', set_type: 'top', actual_weight: 200 }),
+      makeSetLog({ exercise_template_id: 'b', set_type: 'top', actual_weight: 300 }),
+    ]
+
+    const sets = initializeSession([exA, exB], logs)
+
+    // Squat (position 0) should come first
+    expect(sets[0].exercise_template_id).toBe('b')
+    expect(sets[1].exercise_template_id).toBe('a')
+  })
+})

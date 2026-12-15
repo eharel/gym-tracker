@@ -9,7 +9,7 @@ import {
   completeSession,
 } from '../lib/db'
 import { planSession } from '../lib/sessionPlan'
-import { hasEarnedProgression } from '../lib/calculations'
+import { hasEarnedProgression, isMainEffortSet, isWorkingSet } from '../lib/calculations'
 import type { ExerciseTemplate, Session, SetLog, WorkoutTemplate } from '../types'
 import { supabase } from '../lib/supabase'
 
@@ -26,7 +26,7 @@ function formatDuration(startedAt: string, completedAt: string): string {
 
 function calcTotalVolume(setLogs: SetLog[]): number {
   return setLogs
-    .filter(l => (l.set_type === 'top' || l.set_type === 'working' || l.set_type === 'backoff') && l.completed)
+    .filter(l => isWorkingSet(l.set_type) && l.completed)
     .reduce((sum, l) => sum + (l.actual_weight ?? 0) * (l.actual_reps ?? 0), 0)
 }
 
@@ -175,13 +175,13 @@ export default function SummaryScreen() {
   const compRows: CompRow[] = exercises.flatMap(ex => {
     const curr = setLogs.filter(
       l => l.exercise_template_id === ex.id &&
-           (l.set_type === 'top' || l.set_type === 'working' || l.set_type === 'amrap') &&
+           isMainEffortSet(l.set_type) &&
            l.completed && l.actual_weight,
     )
     if (!curr.length) return []
     const prev = lastSetLogs.filter(
       l => l.exercise_template_id === ex.id &&
-           (l.set_type === 'top' || l.set_type === 'working' || l.set_type === 'amrap') &&
+           isMainEffortSet(l.set_type) &&
            l.actual_weight,
     )
     const currW = curr[0].actual_weight!

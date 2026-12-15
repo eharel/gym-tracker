@@ -1,5 +1,18 @@
-import { getExerciseTemplates, getMovementHistory, getProfileCompletedSessions } from './db'
-import { detectLayoff, planFromHistory, type ComebackInfo } from './calculations'
+import {
+  getExerciseTemplates,
+  getMovementHistory,
+  getProfileCompletedSessions,
+  getSession,
+  getSetLogsForSession,
+  getWorkoutTemplate,
+  updateSetTargets,
+} from './db'
+import {
+  detectLayoff,
+  initializeSession,
+  planFromHistory,
+  type ComebackInfo,
+} from './calculations'
 import type { ExerciseTemplate, SetLog } from '../types'
 
 export interface SessionPlan {
@@ -90,10 +103,6 @@ export function describeComebackLifts(summary: ComebackSummary): string {
  * Returns how many sets changed, so the caller can say whether anything moved.
  */
 export async function recomputeSessionTargets(sessionId: string): Promise<number> {
-  const { getSession, getWorkoutTemplate, getSetLogsForSession, updateSetTargets } =
-    await import('./db')
-  const { initializeSession } = await import('./calculations')
-
   const session = await getSession(sessionId)
   if (!session || session.completed_at) return 0
   const template = await getWorkoutTemplate(session.workout_template_id)

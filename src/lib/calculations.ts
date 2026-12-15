@@ -128,6 +128,28 @@ export function calcBackoffWeight(
   return Math.round(raw / roundingIncrement) * roundingIncrement
 }
 
+// ─── Set classification ─────────────────────────────────────────────────────
+//
+// Two distinct questions get asked of a set, and they had drifted into four
+// slightly different inline spellings across the screens. Name them once.
+
+/**
+ * Did this set record real work? Everything except a warmup. Volume totals,
+ * "is anything still unlogged?" checks and session history all count these.
+ */
+export function isWorkingSet(setType: SetLog['set_type']): boolean {
+  return setType !== 'warmup'
+}
+
+/**
+ * Does this set carry the exercise's headline weight? Backoff sets are
+ * excluded: they are prescribed lighter on purpose, so they say nothing about
+ * what was actually lifted that day.
+ */
+export function isMainEffortSet(setType: SetLog['set_type']): boolean {
+  return setType === 'top' || setType === 'working' || setType === 'amrap'
+}
+
 // ─── Rep range parsing ──────────────────────────────────────────────────────
 
 /** '2-4' → 4 | 'AMRAP' → null | '8' → 8 */
@@ -296,8 +318,6 @@ export interface ExercisePlan {
   comebacks: Record<string, ComebackInfo>
 }
 
-const PERFORMED_SET_TYPES = new Set<SetLog['set_type']>(['top', 'working', 'amrap'])
-
 /** The weight a session's main set was done at: the top set, else the first working set. */
 function mainSetWeight(logs: SetLog[]): number | null {
   const main =
@@ -345,7 +365,7 @@ export function planFromHistory(
         logs: ls,
         startedAt: ls[0].session_started_at,
         completedAt: ls[0].session_completed_at,
-        performed: ls.some(l => PERFORMED_SET_TYPES.has(l.set_type) && l.completed),
+        performed: ls.some(l => isMainEffortSet(l.set_type) && l.completed),
       }))
       .sort((a, b) => b.completedAt.localeCompare(a.completedAt))
     const performed = sessions.filter(s => s.performed)
@@ -488,6 +508,54 @@ function getPrevRepsForSet(
 }
 
 /**
+ * The warmup sets an exercise prescribes for a given working weight, as
+ * (weight, reps) pairs in the order they should be performed.
+ *
+ * Returns an empty list for exercises that warm up some other way (or not at
+ * all), including a 'percentage_of_top_set' exercise that is missing its
+ * percentages or reps.
+ */
+function warmupPrescription(
+  ex: ExerciseTemplate,
+  workingWeight: number,
+): { weight: number; reps: number }[] {
+  switch (ex.warmup_rule) {
+    case 'percentage_of_top_set': {
+      const { warmup_percentages: percentages, warmup_reps: reps } = ex
+      if (!percentages || !reps) return []
+      return percentages.map((pct, i) => ({
+        weight: calcWarmupWeight(
+          workingWeight,
+          pct,
+          ex.rounding_increment,
+          barWeightForType(ex.bar_type) ?? 45,
+        ),
+        reps: reps[i],
+      }))
+    }
+
+    case 'dumbbell_percentage':
+      return [{
+        weight: calcDumbbellWarmup(
+          workingWeight,
+          ex.warmup_db_percentage ?? 0.325,
+          ex.rounding_increment,
+        ),
+        reps: ex.warmup_db_reps ?? 10,
+      }]
+
+    case 'fixed_weight':
+      return [{
+        weight: ex.warmup_fixed_weight ?? 0,
+        reps: ex.warmup_fixed_reps ?? 10,
+      }]
+
+    default:
+      return []
+  }
+}
+
+/**
  * Generates pre-populated NewSetLog rows for a new session.
  *
  * - exerciseTemplates: all exercises for the workout, sorted by position
@@ -511,61 +579,21 @@ export function initializeSession(
     const factor = typeof comebackFactor === 'number' ? comebackFactor : comebackFactor?.[ex.id]
     const workingWeight = getSuggestedWeight(ex, lastSetLogs, factor)
 
-    // Warmup sets
+    // Warmup sets. Each rule yields a list of (weight, reps) pairs; building
+    // the rows is the same work in every case.
     if (ex.warmup_rule !== 'none' && workingWeight !== null) {
-      if (
-        ex.warmup_rule === 'percentage_of_top_set' &&
-        ex.warmup_percentages &&
-        ex.warmup_reps
-      ) {
-        for (let i = 0; i < ex.warmup_percentages.length; i++) {
-          const idx = setIndex++
-          result.push({
-            exercise_template_id: ex.id,
-            set_index: idx,
-            set_type: 'warmup',
-            target_weight: calcWarmupWeight(
-              workingWeight,
-              ex.warmup_percentages[i],
-              ex.rounding_increment,
-              barWeightForType(ex.bar_type) ?? 45,
-            ),
-            actual_weight: null,
-            target_reps: String(ex.warmup_reps[i]),
-            // Warmup reps pre-fill from the prescription itself (not history):
-            // one checkbox tap logs the set, no typing
-            actual_reps: ex.warmup_reps[i],
-            is_weight_override: false,
-            completed: false,
-          })
-        }
-      } else if (ex.warmup_rule === 'dumbbell_percentage') {
-        const idx = setIndex++
+      const warmups = warmupPrescription(ex, workingWeight)
+      for (const { weight, reps } of warmups) {
         result.push({
           exercise_template_id: ex.id,
-          set_index: idx,
+          set_index: setIndex++,
           set_type: 'warmup',
-          target_weight: calcDumbbellWarmup(
-            workingWeight,
-            ex.warmup_db_percentage ?? 0.325,
-            ex.rounding_increment,
-          ),
+          target_weight: weight,
           actual_weight: null,
-          target_reps: String(ex.warmup_db_reps ?? 10),
-          actual_reps: ex.warmup_db_reps ?? 10,
-          is_weight_override: false,
-          completed: false,
-        })
-      } else if (ex.warmup_rule === 'fixed_weight') {
-        const idx = setIndex++
-        result.push({
-          exercise_template_id: ex.id,
-          set_index: idx,
-          set_type: 'warmup',
-          target_weight: ex.warmup_fixed_weight ?? 0,
-          actual_weight: null,
-          target_reps: String(ex.warmup_fixed_reps ?? 10),
-          actual_reps: ex.warmup_fixed_reps ?? 10,
+          target_reps: String(reps),
+          // Warmup reps pre-fill from the prescription itself (not history):
+          // one checkbox tap logs the set, no typing
+          actual_reps: reps,
           is_weight_override: false,
           completed: false,
         })

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useUnit } from '../lib/units'
 import { buildGCalUrl } from '../lib/gcal'
+import { isWorkingSet } from '../lib/calculations'
 import { getExerciseTemplates, getSetLogsForSession } from '../lib/db'
 import EditTimesModal from '../components/EditTimesModal'
 import type { ExerciseTemplate, SetLog } from '../types'
@@ -51,7 +52,7 @@ function setTypePill(type: SetLog['set_type']) {
 
 function calcVolume(sets: SetLog[]): number {
   return sets
-    .filter(s => s.completed && (s.set_type === 'working' || s.set_type === 'top' || s.set_type === 'backoff' || s.set_type === 'amrap'))
+    .filter(s => s.completed && isWorkingSet(s.set_type))
     .reduce((sum, s) => sum + (s.actual_weight ?? 0) * (s.actual_reps ?? 0), 0)
 }
 

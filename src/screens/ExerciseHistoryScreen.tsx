@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useUnit } from '../lib/units'
+import { isWorkingSet } from '../lib/calculations'
 import { getSetLogsForExercise } from '../lib/db'
 import LineChart from '../components/LineChart'
 import { supabase } from '../lib/supabase'
@@ -83,11 +84,7 @@ export default function ExerciseHistoryScreen() {
 
         // Volume: all working-type completed sets
         const vol = sessLogs
-          .filter(l =>
-            (l.set_type === 'top' || l.set_type === 'working' ||
-             l.set_type === 'backoff' || l.set_type === 'amrap') &&
-            l.completed && l.actual_weight && l.actual_reps,
-          )
+          .filter(l => isWorkingSet(l.set_type) && l.completed && l.actual_weight && l.actual_reps)
           .reduce((s, l) => s + l.actual_weight! * l.actual_reps!, 0)
 
         const reps = primarySet.actual_reps

@@ -1,10 +1,15 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useUnit } from '../lib/units'
-import { barWeightForType } from '../lib/calculations'
+import {
+  barWeightForType,
+  initializeSession,
+  isMainEffortSet,
+  type ComebackInfo,
+} from '../lib/calculations'
 import { getWorkoutTemplate } from '../lib/db'
-import { initializeSession } from '../lib/calculations'
-import type { ComebackInfo } from '../lib/calculations'
+import { plateBreakdown } from '../lib/plates'
+import CollapsibleBlock from '../components/CollapsibleBlock'
 import { describeComebackLifts, planSession, summarizeComebacks, type ComebackSummary } from '../lib/sessionPlan'
 import type { ExerciseTemplate, NewSetLog, SetLog, WorkoutTemplate } from '../types'
 
@@ -20,20 +25,6 @@ interface PreviewData {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function plateBreakdown(totalWeight: number, barWeight = 45): string | null {
-  const perSide = (totalWeight - barWeight) / 2
-  if (perSide < 0) return null
-  if (perSide === 0) return 'bar only'
-  const available = [45, 35, 25, 10, 5, 2.5]
-  let rem = Math.round(perSide * 100) / 100
-  const plates: number[] = []
-  for (const p of available) {
-    while (rem >= p - 0.01) { plates.push(p); rem = Math.round((rem - p) * 100) / 100 }
-  }
-  if (rem > 0.1) return null
-  return plates.join('+') + '/side'
-}
 
 type SetTypeMeta = { label: string; cls: string }
 function setTypeMeta(type: NewSetLog['set_type']): SetTypeMeta {
@@ -61,26 +52,6 @@ function ComebackBadge({ summary }: { summary: ComebackSummary }) {
   )
 }
 
-function CollapsibleBlock({ title, text }: { title: string; text: string }) {
-  const [open, setOpen] = useState(false)
-  return (
-    <div className="px-1">
-      <button
-        onClick={() => setOpen(o => !o)}
-        className="flex items-center gap-1.5 py-1 text-left active:opacity-70"
-      >
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
-          className={`text-ink-disabled transition-transform ${open ? 'rotate-90' : ''}`}>
-          <polyline points="9 18 15 12 9 6" />
-        </svg>
-        <span className="text-xs font-semibold uppercase tracking-widest text-ink-disabled">{title}</span>
-      </button>
-      {open && <p className="text-sm text-ink-secondary leading-relaxed pt-1 pb-2 pl-5">{text}</p>}
-    </div>
-  )
-}
-
 function PreviewSetRow({
   set,
   barWeight,
@@ -92,7 +63,7 @@ function PreviewSetRow({
 }) {
   const { label, cls } = setTypeMeta(set.set_type)
   const isBar     = barWeight !== null && set.set_type === 'warmup' && set.target_weight === barWeight
-  const plates    = barWeight !== null && !isBar && set.target_weight ? plateBreakdown(set.target_weight, barWeight) : null
+  const plates    = barWeight !== null && !isBar && set.target_weight ? plateBreakdown(set.target_weight, barWeight, { compact: true }) : null
   const pctOfTop = (set.set_type === 'warmup' || set.set_type === 'backoff') &&
     barWeight !== null && workingWeight && set.target_weight
     ? Math.round((set.target_weight / workingWeight) * 100)
@@ -142,20 +113,18 @@ function PreviewExerciseCard({
 }) {
   const unit       = useUnit()
   const barWeight  = barWeightForType(exercise.bar_type)
-  const workingSet = sets.find(s => s.set_type === 'top' || s.set_type === 'working')
+  const workingSet = sets.find(s => isMainEffortSet(s.set_type))
   const workingW   = workingSet?.target_weight ?? null
 
   const prevSet    = lastSetLogs.find(l =>
-    l.exercise_template_id === exercise.id &&
-    (l.set_type === 'top' || l.set_type === 'working'),
+    l.exercise_template_id === exercise.id && isMainEffortSet(l.set_type),
   )
   const prevWeight = prevSet?.actual_weight ?? null
-  const plates     = barWeight !== null && workingW ? plateBreakdown(workingW, barWeight) : null
+  const plates     = barWeight !== null && workingW ? plateBreakdown(workingW, barWeight, { compact: true }) : null
   // Weight was auto-progressed at init: exactly one increment above the
   // reference session it derived from (may be older than lastSetLogs)
   const refSet = refLogs.find(l =>
-    l.exercise_template_id === exercise.id &&
-    (l.set_type === 'top' || l.set_type === 'working') && l.completed,
+    l.exercise_template_id === exercise.id && isMainEffortSet(l.set_type) && l.completed,
   )
   const refWeight = refSet?.actual_weight ?? refSet?.target_weight ?? null
   const progressed = workingW !== null && refWeight !== null &&
